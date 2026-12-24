@@ -1,3 +1,4 @@
+
 #include <ModbusMaster.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
@@ -51,10 +52,6 @@ String publishedDeviceTypeCode = "3";
 #define SD_MISO_PIN 38
 
 #define CHUNK_SIZE 512
-
-// SD Card File Path Definitions
-const char *dirPath = "/CCMS";
-const char *filePath = "/CCMS/Meter_Readings.txt";
 
 // Initialize SPI for SD Card
 SPIClass spi2(HSPI);  //SD Card
@@ -112,18 +109,6 @@ float IHY_ = 0.0;
 float IHB_ = 0.0;
 
 
-float CrestVR_ = 0.0;
-float CrestVY_ = 0.0;
-float CrestVB_ = 0.0;
-float CrestIR_ = 0.0;
-float CrestIY_ = 0.0;
-float CrestIB_ = 0.0;
-float KFactorVR_ = 0.0;
-float KFactorVY_ = 0.0;
-float KFactorVB_ = 0.0;
-float KFactorIR_ = 0.0;
-float KFactorIY_ = 0.0;
-float KFactorIB_ = 0.0;
 float HarR3V_ = 0.0;
 float HarY3V_ = 0.0;
 float HarB3V_ = 0.0;
@@ -143,8 +128,6 @@ float HarR7I_ = 0.0;
 float HarY7I_ = 0.0;
 float HarB7I_ = 0.0;
 
-float KVA_MAX_DEM_ = 0.0;
-float VA_TOTAL_ = 0.0;
 
 long count = 0;
 
@@ -164,13 +147,11 @@ unsigned long readingsSamplingInterval = 100;
 /* Readings related variables */
 #define RXD2 2  // RS485 or RS232, Hardware Serial2
 #define TXD2 1  // RS485 or RS232, Hardware Serial2
-uint16_t au16data[16];
 uint8_t result;
 ModbusMaster node;
 
 // JSY-MK-354 registers 256-595
 uint16_t allRegs[340] = { 0 };
-float wattstotal, disp_pf_avg, vatotal, varphase, vayphase, vabphase, vllavg, vryphase, vybphase, vbrphase, vlnavg, vrphase, vyphase, vbphase, iavg, irphase, iyphase, ibphase, freq, iewh, ievah, ilh, co2, tpfavg, wheb, vaheb, whdg, vahdg, vhrphase, vhyphase, vhbphase, ihrphase, ihyphase, ihbphase, pfavg;
 
 #define EEPROM_SIZE 1024
 #define OTA_URL_EEPROM_FROM 560
@@ -201,7 +182,8 @@ char passwordBuffer[64];
 char *broker;
 char *username;
 char *password;
-uint16_t mqtt_port;
+uint16_t mqtt_port = 0;
+bool mqttCredentialsLoaded = false;
 
 const char apn[] = "";  //APN automatically detects for 4G SIM IN MOST CASES, IF NOT DETECTED, THEN ENTER APN
 
@@ -279,6 +261,7 @@ HttpClient http(client, server, port);
 // type is the number written in the 354 JSON: 3 = 3P-Basic, 4 = 3P-Adv.
 #define MAX_METER_SETUPS 32
 struct MeterSetup {
+  uint16_t deviceId;  // device_id from GetDeviceConfig, published as "id"
   uint8_t slaveId;
   uint16_t model;
   uint8_t typeCode;
@@ -287,63 +270,21 @@ struct MeterSetup {
 MeterSetup meterSetups[MAX_METER_SETUPS];
 int meterSetupCount = 0;
 bool singleDeviceMode = false;
+bool singleModeFormat = false;  // true when device mode is S
 enum DeviceSetupStep { SETUP_ASK_MODE,
                        SETUP_DONE };
 DeviceSetupStep deviceSetupStep = SETUP_ASK_MODE;
 uint8_t active354Slave = 1;
-const char *DEFAULT_METERS = "1:354:3:Device1,2:1039:1:Device2,3:1039:1:Device3";
+uint16_t active354DeviceId = 1;
+const char *active354Name = "";
 
-bool parseMeterSetup(const String &list) {
-  MeterSetup temp[MAX_METER_SETUPS];
-  int count = 0;
-  int start = 0;
-
-  while (start < list.length() && count < MAX_METER_SETUPS) {
-    int comma = list.indexOf(',', start);
-    if (comma < 0) comma = list.length();
-    String item = list.substring(start, comma);
-    item.trim();
-    start = comma + 1;
-    if (item.length() == 0) continue;
-
-    int c1 = item.indexOf(':');
-    int c2 = c1 < 0 ? -1 : item.indexOf(':', c1 + 1);
-    int c3 = c2 < 0 ? -1 : item.indexOf(':', c2 + 1);
-    if (c1 < 0 || c2 < 0 || c3 < 0) return false;
-
-    int slave = item.substring(0, c1).toInt();
-    int model = item.substring(c1 + 1, c2).toInt();
-    int typeCode = item.substring(c2 + 1, c3).toInt();
-    String name = item.substring(c3 + 1);
-    name.trim();
-
-    if (slave < 1 || slave > 247) return false;
-    if (model != 354 && model != 1039) return false;
-    if (typeCode < 1 || typeCode > 4) return false;
-    if (name.length() == 0 || name.length() > 23) return false;
-    for (int i = 0; i < count; i++) {
-      if (temp[i].slaveId == slave) return false;
-    }
-
-    temp[count].slaveId = slave;
-    temp[count].model = model;
-    temp[count].typeCode = typeCode;
-    name.toCharArray(temp[count].name, sizeof(temp[count].name));
-    count++;
-  }
-
-  if (count == 0 || start < list.length()) return false;
-  meterSetupCount = count;
-  for (int i = 0; i < count; i++) meterSetups[i] = temp[i];
-  return true;
-}
 
 void printMeterSetup() {
   for (int i = 0; i < meterSetupCount; i++) {
-    Serial.printf("Device %d  %s  slave id %u\n",
-                  i + 1,
-                  meterSetups[i].model == 354 ? "3P" : "1P",
-                  meterSetups[i].slaveId);
+    Serial.printf("Device ID    : %u\n", meterSetups[i].deviceId);
+    Serial.printf("Device name  : %s\n", meterSetups[i].name);
+    Serial.printf("Device type  : %d\n", meterSetups[i].model == 354 ? 3 : 1);
+    Serial.printf("Slave ID     : %u\n", meterSetups[i].slaveId);
   }
 }
 
@@ -368,6 +309,7 @@ bool addDevice(uint8_t deviceNo, const char *phase, uint8_t slaveId) {
   }
 
   MeterSetup &meter = meterSetups[meterSetupCount];
+  meter.deviceId = deviceNo;
   meter.slaveId = slaveId;
   if (strcmp(phase, "3P") == 0 || strcmp(phase, "3") == 0) {
     meter.model = 354;
@@ -381,13 +323,11 @@ bool addDevice(uint8_t deviceNo, const char *phase, uint8_t slaveId) {
   }
   snprintf(meter.name, sizeof(meter.name), "Device%u", deviceNo);
   meterSetupCount++;
-  Serial.printf("Device %u added\n", deviceNo);
   return true;
 }
 
 void finishDeviceSetup() {
   deviceSetupStep = SETUP_DONE;
-  Serial.println("All devices added");
   printMeterSetup();
 
   String list;
@@ -398,31 +338,14 @@ void finishDeviceSetup() {
   preferences.putString("METERS", list);
 }
 
-const char *meterNameForSlave(uint8_t slaveId) {
-  for (int i = 0; i < meterSetupCount; i++) {
-    if (meterSetups[i].slaveId == slaveId) return meterSetups[i].name;
-  }
-  return "";
-}
-
-const char *deviceTypeForSlave(uint8_t slaveId) {
+int deviceTypeForSlave(uint8_t slaveId) {
   for (int i = 0; i < meterSetupCount; i++) {
     if (meterSetups[i].slaveId != slaveId) continue;
-    return (meterSetups[i].typeCode == 3 || meterSetups[i].typeCode == 4) ? "3" : "1";
+    if (meterSetups[i].typeCode == 3 || meterSetups[i].typeCode == 4) return 3;
+    return 1;
   }
-  if (publishedDeviceTypeCode == "3" || publishedDeviceTypeCode == "4") return "3";
-  return "1";
-}
-
-bool saveMeterSetupList(const String &list) {
-  if (!parseMeterSetup(list)) {
-    Serial.println("Meter setup rejected. Use slave:model:type:name,...");
-    return false;
-  }
-  preferences.putString("METERS", list);
-  printMeterSetup();
-  Serial.println("Meter setup saved");
-  return true;
+  if (publishedDeviceTypeCode == "3" || publishedDeviceTypeCode == "4") return 3;
+  return 1;
 }
 
 const char *deviceTypeNameFromCode(uint8_t code) {
@@ -433,9 +356,7 @@ const char *deviceTypeNameFromCode(uint8_t code) {
 }
 
 String readBuffer;
-String doorStatus = "Open";
 
-const char *phoneNumber = "+919041704179";  // Format: +91 followed by 10-digit Indian mobile number
 
 StaticJsonDocument<1024> eventIds;
 StaticJsonDocument<1024> deviceTypes;
@@ -561,7 +482,6 @@ void setup() {
   syncTimeFromSIM();
   /////////////////////////////
 
-  mqtt.setServer(broker, mqtt_port);
   mqtt.setBufferSize(8192);
   mqtt.setCallback(mqttCallback);
 
@@ -892,7 +812,7 @@ void loop() {
     getDeviceConfig();
   }
 
-  if (deviceSetupStep == SETUP_DONE) {
+  if (deviceSetupStep == SETUP_DONE && mqttCredentialsLoaded) {
     if (!mqtt.connected()) {
       connectToMQTT();
     } else {
@@ -990,97 +910,50 @@ void check4Gmodule() {
     // Check version if modem is connected
     // checkVersion();
     setRTCFromString(getDateTime());
-    // MQTT broker + device mode come from GetDeviceConfig in loop
-    setMqttCredsHost();
-    mqtt.setServer(broker, mqtt_port);
+    // MQTT credentials and meter setup are loaded together by GetDeviceConfig.
   } else {
     Serial.println("No LTE Internet");
   }
 }
 
-void fetchMqttCreds() {
-  Serial.println("Fetching MQTT credentials...");
-
-  const char *credsHost = "ccmsurl-env.eba-ubemb93t.ap-south-1.elasticbeanstalk.com";
-  const int credsPort = 80;               // your server port
-  const char *credsPath = "/creds/mqtt";  // API endpoint
-
-  HttpClient credsHttp(client, credsHost, credsPort);
-
-  credsHttp.beginRequest();
-  credsHttp.get(credsPath);
-  credsHttp.endRequest();
-
-  int statusCode = credsHttp.responseStatusCode();
-  Serial.print("Status code: ");
-  Serial.println(statusCode);
-
-  if (statusCode == 200) {
-    String response = credsHttp.responseBody();  // <-- only the body
-    response.trim();
-    Serial.print("Received MQTT creds: ");
-    Serial.println(response);
-    setMqttCreds(response);
-  } else {
-    Serial.println("Failed to fetch MQTT creds");
-  }
-}
-
-void getMqttCreds() {
-  Serial.println("Fetching MQTT credentials...");
-
-  const char server[] = "124.40.247.18";
-  const int port = 215;               // your server port
-  const char URL[] = "/dblayer/mqtt";  // API endpoint
-
-  HttpClient credsHttp(client, server, port);
-
-  credsHttp.beginRequest();
-  credsHttp.get(URL);
-  credsHttp.endRequest();
-
-  int statusCode = credsHttp.responseStatusCode();
-  Serial.print("Status code: ");
-  Serial.println(statusCode);
-
-  if (statusCode == 200) {
-    String response = credsHttp.responseBody();  // <-- only the body
-    response.trim();
-    Serial.print("Received MQTT creds: ");
-    Serial.println(response);
-    setMqttCreds(response);
-  } else {
-    Serial.println("Failed to fetch MQTT creds");
-  }
-}
 
 unsigned long lastSetupFetchMillis = 0;
 
-void useDefaultMeters() {
-  singleDeviceMode = false;
-  if (!parseMeterSetup(DEFAULT_METERS)) {
-    Serial.println("Default meter list was rejected");
-    return;
-  }
-  deviceSetupStep = SETUP_DONE;
-  Serial.println("No endpoint response. Using default meters");
-  printMeterSetup();
+// Clears any partly loaded setup so GetDeviceConfig is asked again.
+void clearDeviceConfig() {
+  singleModeFormat = false;
+  meterSetupCount = 0;
+  deviceSetupStep = SETUP_ASK_MODE;
+  preferences.remove("METERS");
 }
 
-// Response:
-// broker,port,username,password,otaUrl,S,3
-// broker,port,username,password,otaUrl,M,3,{Device1,3P,1},{Device2,1P,2},{Device3,1P,3}
-// otaUrl optional: broker,port,username,password,S,3
+// Reads a JSON value (text or number) as trimmed text. Missing value gives "".
+String jsonText(JsonVariant value) {
+  if (value.isNull()) return "";
+  String text = value.as<String>();
+  text.trim();
+  return text;
+}
+
+// GetDeviceConfig response (JSON):
+// {
+//   "mt_sr": "124.40.247.18", "mt_prt": 215, "uname": "ttbs", "upass": "ttbs@123",
+//   "ota_lnk": "ota_link", "dmode": "M", "nod": 3,
+//   "devices": [
+//     { "did": "1", "dname": "IED 1", "dtype": "3P", "sid": 1 },
+//     { "did": "2", "dname": "IED 2", "dtype": "1P", "sid": 2 },
+//     { "did": "3", "dname": "IED 3", "dtype": "1P", "sid": 3 }
+//   ]
+// }
+// Single device (no devices list), did = device type 1..4:
+// {"mt_sr":"124.40.247.18","mt_prt":215,"uname":"ttbs","upass":"ttbs@123","ota_lnk":"ota_link","did":4,"dmode":"S","nod":1}
+// dmode "M" = nod entries in devices.
 bool getDeviceConfig() {
 
-  // Check connection
   if (!modem.isGprsConnected()) return true;
-
-  // API call every 5 seconds
   if (millis() - lastSetupFetchMillis < 5000) return true;
 
   lastSetupFetchMillis = millis();
-
   Serial.println("Get device config...");
 
   const char *host = "124.40.247.18";
@@ -1101,6 +974,7 @@ bool getDeviceConfig() {
 
   String auth = "max24:max24";
   String encodedAuth = base64::encode(auth);
+
   http.beginRequest();
   http.get(path);
   http.sendHeader("Authorization", "Basic " + encodedAuth);
@@ -1113,6 +987,12 @@ bool getDeviceConfig() {
   if (statusCode != 200 || body.length() == 0) {
     unsigned long waited = millis() - started;
     if (waited < 5000) delay(5000 - waited);
+
+    Serial.println("GetDeviceConfig API unavailable. No default meters will be loaded.");
+    meterSetupCount = 0;
+    deviceSetupStep = SETUP_ASK_MODE;
+    preferences.remove("METERS");
+    return false;
   }
 
   Serial.print("Response: ");
@@ -1120,294 +1000,184 @@ bool getDeviceConfig() {
   Serial.print("Status code: ");
   Serial.println(statusCode);
 
-  if (statusCode != 200 || body.length() == 0) {
-    setMqttCredsHost();
-    mqtt.setServer(broker, mqtt_port);
-    useDefaultMeters();
-    return true;
+  DynamicJsonDocument cfg(6144);
+  DeserializationError cfgError = deserializeJson(cfg, body);
+  if (cfgError) {
+    Serial.print("Invalid GetDeviceConfig JSON: ");
+    Serial.println(cfgError.c_str());
+    clearDeviceConfig();
+    return false;
   }
 
-  // MQTT: broker,port,username,password  then  mode payload
-  int c1 = body.indexOf(',');
-  int c2 = (c1 < 0) ? -1 : body.indexOf(',', c1 + 1);
-  int c3 = (c2 < 0) ? -1 : body.indexOf(',', c2 + 1);
-  int c4 = (c3 < 0) ? -1 : body.indexOf(',', c3 + 1);
+  String mqttServer = jsonText(cfg["mt_sr"]);
+  String mqttPort = jsonText(cfg["mt_prt"]);
+  String mqttUser = jsonText(cfg["uname"]);
+  String mqttPass = jsonText(cfg["upass"]);
+  String otaUrl = jsonText(cfg["ota_lnk"]);
+  String mode = jsonText(cfg["dmode"]);
+  String countText = jsonText(cfg["nod"]);
+  mode.toUpperCase();
 
-  if (c1 < 0 || c2 < 0 || c3 < 0 || c4 < 0) {
-    Serial.println("Invalid GetDeviceConfig format (MQTT + mode required)");
-    setMqttCredsHost();
-    mqtt.setServer(broker, mqtt_port);
-    useDefaultMeters();
-    return true;
+  if (!setMqttCreds(mqttServer + "," + mqttPort + "," + mqttUser + "," + mqttPass)) {
+    Serial.println("Invalid MQTT credentials in GetDeviceConfig response");
+    clearDeviceConfig();
+    return false;
   }
 
-  String mqttPart = body.substring(0, c4);
-  String afterMqtt = body.substring(c4 + 1);
-  afterMqtt.trim();
-
-  setMqttCreds(mqttPart);
   mqtt.setServer(broker, mqtt_port);
-
-  // Optional OTA link before mode (S/M), stored in EEPROM
-  String modeBody = afterMqtt;
-  String otaUrl = "";
-  if (!(afterMqtt.startsWith("S,") || afterMqtt.startsWith("M,") || afterMqtt.equals("S") || afterMqtt.equals("M"))) {
-    int sPos = afterMqtt.indexOf(",S,");
-    int mPos = afterMqtt.indexOf(",M,");
-    int modeAt = -1;
-    if (sPos >= 0 && (mPos < 0 || sPos < mPos)) modeAt = sPos;
-    else if (mPos >= 0) modeAt = mPos;
-
-    if (modeAt >= 0) {
-      otaUrl = afterMqtt.substring(0, modeAt);
-      otaUrl.trim();
-      modeBody = afterMqtt.substring(modeAt + 1);
-      modeBody.trim();
-    }
-  }
 
   if (otaUrl.length() > 0) {
     writeEEPROM(OTA_URL_EEPROM_FROM, OTA_URL_EEPROM_TO, otaUrl);
     Serial.print("OTA link saved to EEPROM: ");
     Serial.println(otaUrl);
-  } else {
-    Serial.println("No OTA link in GetDeviceConfig response");
   }
 
-  // Separate mode and remaining data
-  int comma = modeBody.indexOf(',');
-
-  String mode = comma < 0 ? modeBody : modeBody.substring(0, comma);
-  String rest = "";
-
-  if (comma >= 0) {
-    rest = modeBody.substring(comma + 1);
-  }
-
-  mode.trim();
-  mode.toUpperCase();
-  rest.trim();
-
-  // SINGLE DEVICE MODE
-  if (mode == "S") {
-
-    if (rest != "1" && rest != "2" && rest != "3" && rest != "4") {
-      Serial.println("Device type was not loaded");
-      publishError("0", "Get Device Config Api Error");
-      return false;
-    }
-
-    singleDeviceMode = true;
-    publishedDeviceTypeCode = rest;
-    active354Slave = 1;
-
-    if (rest == "1") deviceType = "1P-Basic";
-    else if (rest == "2") deviceType = "1P-Adv";
-    else if (rest == "4") deviceType = "3P-Adv";
-    else deviceType = "3P-Basic";
-
-    deviceSetupStep = SETUP_DONE;
-
-    Serial.print("response = ");
-    Serial.println(rest);
-
-    return true;
-  }
-
-  // MULTIPLE DEVICE MODE
-  if (mode != "M") {
-    useDefaultMeters();
-    return true;
-  }
-
-  singleDeviceMode = false;
-
-  // Get number of devices
-  int countComma = rest.indexOf(',');
-
-  if (countComma < 0) {
-    publishError("0", "Get Device Config Api Error");
+  if (mode != "S" && mode != "M") {
+    Serial.println("Invalid device mode");
+    clearDeviceConfig();
     return false;
   }
-
-  String countText = rest.substring(0, countComma);
-  countText.trim();
 
   int numberOfDevices = countText.toInt();
-  // check the numbers is in valid format
-  if (numberOfDevices < 1 ||numberOfDevices > MAX_METER_SETUPS ||String(numberOfDevices) != countText) {
+  JsonArray devices = cfg["devices"].as<JsonArray>();
+
+  // Single device without a devices list: the device is described at the top level.
+  bool singleByType = (mode == "S" && devices.isNull());
+
+  if (numberOfDevices < 1 ||
+      numberOfDevices > MAX_METER_SETUPS ||
+      String(numberOfDevices) != countText ||
+      (mode == "S" && numberOfDevices != 1) ||
+      (!singleByType && (devices.isNull() || (int)devices.size() != numberOfDevices))) {
     Serial.println("Invalid device count");
-    publishError("0", "Get Device Config Api Error");
+    clearDeviceConfig();
+    publishError("0", "Get Device Config Api Error", 0, 0, 0);
     return false;
   }
 
-  Serial.printf("Number of devices: %d\n", numberOfDevices);
+  Serial.printf("Mode              : %s\n", mode == "S" ? "S (single)" : "M (multiple)");
+  Serial.printf("Number of devices : %d\n", numberOfDevices);
 
-  meterSetupCount = 0;
+  // S mode is published as one flat reading (device_id, device_name, device_type, slave_id, ...).
+  singleModeFormat = (mode == "S");
 
-  // Start reading device details
-  int searchPosition = countComma + 1;
-
-  // Add devices according to backend count
-  for (int deviceNo = 1; deviceNo <= numberOfDevices; deviceNo++) {
-
-    // Find the next device information
-    int start = rest.indexOf('{', searchPosition);
-    int end = rest.indexOf('}', start);
-
-    if (start < 0 || end < 0) {
-      Serial.printf("Device %d details not found\n", deviceNo);
-      meterSetupCount = 0;
-      publishError("0", "Get Device Config Api Error");
-      return false;
-    }
-
-    // Extract device information
-    String device = rest.substring(start + 1, end);
-
-    // Separate name, type and slave ID
-    int firstComma = device.indexOf(',');
-    int secondComma = device.indexOf(',', firstComma + 1);
-
-    if (firstComma < 0 || secondComma < 0) {
-      meterSetupCount = 0;
-      publishError("0", "Get Device Config Api Error");
-      return false;
-    }
-
-    String name = device.substring(0, firstComma);
-    String phase = device.substring(firstComma + 1, secondComma);
-    String slaveText = device.substring(secondComma + 1);
-
-    name.trim();
-    phase.trim();
+  // Single device described at the top level: did (device_id), dtype (device_type), optional dname and sid.
+  // {"...","did":1,"dtype":"3P","dname":"IED 1","sid":1,"dmode":"S","nod":1}
+  // All four keys (did, dname, dtype, sid) are required; nothing is assumed.
+  if (singleByType) {
+    String idText = jsonText(cfg["did"]);
+    String phase = jsonText(cfg["dtype"]);
+    String slaveText = jsonText(cfg["sid"]);
+    String name = jsonText(cfg["dname"]);
     phase.toUpperCase();
-    slaveText.trim();
 
-    // Check device type
     String phaseCode = "";
+    if (phase == "3P" || phase == "3") phaseCode = "3P";
+    else if (phase == "1P" || phase == "1") phaseCode = "1P";
 
-    if (phase == "3P" || phase == "3") {
-      phaseCode = "3P";
-    }
-    else if (phase == "1P" || phase == "1") {
-      phaseCode = "1P";
-    }
-
-    // Convert slave ID into number
+    int deviceId = idText.toInt();
     int slaveId = slaveText.toInt();
 
-    // Validate device details
-    if (name.length() == 0 ||name.length() > 23 ||phaseCode == "" ||slaveId < 1 ||slaveId > 247 ||String(slaveId) != slaveText) {
-      Serial.printf("Invalid device %d\n", deviceNo);
-      meterSetupCount = 0;
-      publishError("0", "Get Device Config Api Error");
+    if (deviceId < 1 || deviceId > 255 || String(deviceId) != idText ||
+        name.length() == 0 || name.length() > 23 || phaseCode == "" ||
+        slaveId < 1 || slaveId > 247 || String(slaveId) != slaveText) {
+      Serial.println("Invalid single device details");
+      clearDeviceConfig();
+      publishError("0", "Get Device Config Api Error", 0, 0, 0);
       return false;
     }
 
-    // Add device
-    if (!addDevice(deviceNo, phaseCode.c_str(), (uint8_t)slaveId)) {
-
-      Serial.printf("Device %d was not added\n", deviceNo);
-      meterSetupCount = 0;
-      publishError("0", "Get Device Config Api Error");
+    meterSetupCount = 0;
+    if (!addDevice((uint8_t)deviceId, phaseCode.c_str(), (uint8_t)slaveId)) {
+      clearDeviceConfig();
+      publishError("0", "Get Device Config Api Error", 0, 0, 0);
       return false;
     }
 
-    // Save device name
-    name.toCharArray(
-      meterSetups[meterSetupCount - 1].name,
-      sizeof(meterSetups[meterSetupCount - 1].name)
-    );
+    name.toCharArray(meterSetups[0].name, sizeof(meterSetups[0].name));
 
-    Serial.printf("Added Device %d: %s, %s, Slave ID: %d\n",
-                  deviceNo, name.c_str(), phaseCode.c_str(), slaveId);
-
-    // Move to next device
-    searchPosition = end + 1;
+    finishDeviceSetup();
+    singleDeviceMode = false;
+    return true;
   }
 
-  // Complete device setup
-  finishDeviceSetup();
+  meterSetupCount = 0;
+  int deviceNo = 0;
 
-  Serial.println("All devices added successfully");
+  // M (or S with a devices list) reads the device records: did, dname, dtype, sid.
+  for (JsonObject device : devices) {
+    deviceNo++;
+
+    String idText = jsonText(device["did"]);
+    String name = jsonText(device["dname"]);
+    String phase = jsonText(device["dtype"]);
+    String slaveText = jsonText(device["sid"]);
+    phase.toUpperCase();
+
+    String phaseCode = "";
+    if (phase == "3P" || phase == "3") phaseCode = "3P";
+    else if (phase == "1P" || phase == "1") phaseCode = "1P";
+
+    int deviceId = idText.toInt();
+    int slaveId = slaveText.toInt();
+
+    if (deviceId < 1 || deviceId > 255 || String(deviceId) != idText ||
+        name.length() == 0 || name.length() > 23 ||
+        phaseCode == "" || slaveId < 1 || slaveId > 247 ||
+        String(slaveId) != slaveText) {
+      Serial.printf("Invalid device %d\n", deviceNo);
+      clearDeviceConfig();
+      publishError("0", "Get Device Config Api Error", 0, 0, 0);
+      return false;
+    }
+
+    if (!addDevice((uint8_t)deviceId, phaseCode.c_str(), (uint8_t)slaveId)) {
+      Serial.printf("Device %d was not added\n", deviceNo);
+      clearDeviceConfig();
+      publishError("0", "Get Device Config Api Error", 0, 0, 0);
+      return false;
+    }
+
+    name.toCharArray(
+      meterSetups[meterSetupCount - 1].name,
+      sizeof(meterSetups[meterSetupCount - 1].name));
+
+  }
+
+  finishDeviceSetup();
+  singleDeviceMode = false;
 
   return true;
 }
 
-// void publishError(String errorCode, String errorType) {
-//   DynamicJsonDocument error_doc(512);
-//   error_doc["id"] = MAC_ID;
-//   error_doc["info"] = "Error";
-//   error_doc["errorType"] = errorType;
-//   error_doc["errorCode"] = errorCode;
-//   error_doc["dateTime"] = getDateTime();
-//   String error_Str;
-//   serializeJson(error_doc, error_Str);
-//   Serial.print(errorType);
-//   Serial.println(error_Str);
-//   if (securedMode) {
-//     error_Str = initiateEncryption(error_Str);
-//   }
-//   if (!mqtt.connected()) {
-//     connectToMQTT();
-//   } else {
-//     mqtt.loop();
-//   }
-//   if (mqtt.connected()) {
-//     mqtt.publish("pqm_error", error_Str.c_str());
-//   } else {
-//     Serial.print("MQTT not connected. Cannot publish ");
-//     Serial.println(errorType);
-//   }
-// }
-void publishError(String errorCode, String errorDescription) {
-
-  DynamicJsonDocument error_doc(512);
-
-  error_doc["deviceId"] = MAC_ID;
-  error_doc["errorCode"] = errorCode;
-  error_doc["errorDescription"] = errorDescription;
-  error_doc["dateTime"] = getCurrentTime();
-
-  String error_Str;
-  serializeJson(error_doc, error_Str);
-
-  Serial.println("ERROR DETECTED:");
-  Serial.println(error_Str);
-
-  if (securedMode) {
-    error_Str = initiateEncryption(error_Str);
-  }
-
-  if (mqtt.connected()) {
-    if (mqtt.publish("pqm_error", error_Str.c_str())) {
-      Serial.println("Error published successfully.");
-    } else {
-      Serial.println("Error publishing failed.");
-    }
-  } else {
-    Serial.println("MQTT disconnected. Error pending.");
-    // Store the error and retry after MQTT reconnect.
-  }
-}
-
-void publishMeterError(uint8_t slaveId, const char *name, String errorCode, String errorDescription) {
+void publishError(String errorCode, String errorType, uint16_t deviceId, int deviceTypeCode, uint8_t deviceSid) {
   DynamicJsonDocument error_doc(512);
   error_doc["id"] = MAC_ID;
   error_doc["info"] = "Error";
-  error_doc["dateTime"] = getCurrentTime();
-  error_doc["errorType"] = errorDescription;
+  error_doc["errorType"] = errorType;
   error_doc["errorCode"] = errorCode;
-  error_doc["slaveId"] = slaveId;
-  error_doc["name"] = (name != nullptr && name[0] != '\0') ? name : "Device1";
-
+  error_doc["dateTime"] = getDateTime();
+  if (deviceId > 0) {
+    error_doc["device_id"] = deviceId;
+  }
   String error_Str;
   serializeJson(error_doc, error_Str);
-  Serial.println("ERROR DETECTED:");
+  Serial.print(errorType);
   Serial.println(error_Str);
-  if (securedMode) error_Str = initiateEncryption(error_Str);
-  if (mqtt.connected()) mqtt.publish("pqm_error", error_Str.c_str());
+  if (securedMode) {
+    error_Str = initiateEncryption(error_Str);
+  }
+  if (!mqtt.connected()) {
+    connectToMQTT();
+  } else {
+    mqtt.loop();
+  }
+  if (mqtt.connected()) {
+    mqtt.publish("pqm_error", error_Str.c_str());
+  } else {
+    Serial.print("MQTT not connected. Cannot publish ");
+    Serial.println(errorType);
+  }
 }
 
 void loopMqttWithoutSerialLog() {
@@ -1416,53 +1186,43 @@ void loopMqttWithoutSerialLog() {
   }
 }
 
-void setMqttCreds(String response) {
+bool setMqttCreds(String response) {
   int firstComma = response.indexOf(',');
   int secondComma = response.indexOf(',', firstComma + 1);
   int thirdComma = response.indexOf(',', secondComma + 1);
 
-  if (firstComma > 0 && secondComma > 0 && thirdComma > 0) {
-    String brokerStr = response.substring(0, firstComma);
-    String portStr = response.substring(firstComma + 1, secondComma);
-    String usernameStr = response.substring(secondComma + 1, thirdComma);
-    String passwordStr = response.substring(thirdComma + 1);
-
-    brokerStr.toCharArray(brokerBuffer, sizeof(brokerBuffer));
-    usernameStr.toCharArray(usernameBuffer, sizeof(usernameBuffer));
-    passwordStr.toCharArray(passwordBuffer, sizeof(passwordBuffer));
-
-    broker = brokerBuffer;
-    mqtt_port = (uint16_t)portStr.toInt();
-    username = usernameBuffer;
-    password = passwordBuffer;
-
-    Serial.print("Broker: ");
-    Serial.println(broker);
-    Serial.print("Port: ");
-    Serial.println(mqtt_port);
-    Serial.print("Username: ");
-    Serial.println(username);
-    Serial.print("Password: ");
-    Serial.println(password);
-  } else {
-    Serial.println("Invalid response format!");
+  if (firstComma <= 0 || secondComma <= firstComma + 1 ||
+      thirdComma <= secondComma + 1 || thirdComma >= response.length() - 1) {
+    return false;
   }
-}
 
-void setMqttCredsHost() {
-  String brokerStr = "mqtt.remsmartsystems.com";
-  String portStr = "215";
-  String usernameStr = "ttbs";
-  String passwordStr = "ttbs@123";
+  String brokerStr = response.substring(0, firstComma);
+  String portStr = response.substring(firstComma + 1, secondComma);
+  String usernameStr = response.substring(secondComma + 1, thirdComma);
+  String passwordStr = response.substring(thirdComma + 1);
+
+  brokerStr.trim();
+  portStr.trim();
+  usernameStr.trim();
+  passwordStr.trim();
+
+  int parsedPort = portStr.toInt();
+  if (brokerStr.length() == 0 || brokerStr.length() >= sizeof(brokerBuffer) ||
+      usernameStr.length() == 0 || usernameStr.length() >= sizeof(usernameBuffer) ||
+      passwordStr.length() == 0 || passwordStr.length() >= sizeof(passwordBuffer) ||
+      parsedPort < 1 || parsedPort > 65535 || String(parsedPort) != portStr) {
+    return false;
+  }
 
   brokerStr.toCharArray(brokerBuffer, sizeof(brokerBuffer));
   usernameStr.toCharArray(usernameBuffer, sizeof(usernameBuffer));
   passwordStr.toCharArray(passwordBuffer, sizeof(passwordBuffer));
 
   broker = brokerBuffer;
-  mqtt_port = (uint16_t)portStr.toInt();
+  mqtt_port = (uint16_t)parsedPort;
   username = usernameBuffer;
   password = passwordBuffer;
+  mqttCredentialsLoaded = true;
 
   Serial.print("Broker: ");
   Serial.println(broker);
@@ -1470,9 +1230,11 @@ void setMqttCredsHost() {
   Serial.println(mqtt_port);
   Serial.print("Username: ");
   Serial.println(username);
-  Serial.print("Password: ");
-  Serial.println(password);
+  Serial.println("Password: [loaded]");
+
+  return true;
 }
+
 
 void connectToMQTT() {
   /* Loop until connected to MQTT server */
@@ -1648,7 +1410,7 @@ void sendFileMQTT(fs::FS &fs, const char *path) {
 
 void publishSDCardDataChunk(const char *chunkData, int chunkNo) {
   StaticJsonDocument<2048> sd_chunk_doc;
-  sd_chunk_doc["id"] = MAC_ID;
+  sd_chunk_doc["mac_id"] = MAC_ID;
   sd_chunk_doc["info"] = "SD-Chunk";
   sd_chunk_doc["chunkNumber"] = chunkNo;
   sd_chunk_doc["chunkData"] = chunkData;
@@ -1671,7 +1433,7 @@ void publishSDCardDataChunk(const char *chunkData, int chunkNo) {
 void publishGPSCoordinates() {
   if (!getGPSLocation()) return;
   DynamicJsonDocument gps_doc(512);
-  gps_doc["id"] = MAC_ID;
+  gps_doc["mac_id"] = MAC_ID;
   gps_doc["info"] = "GPS Coordinates";
   gps_doc["latitude"] = latitude;
   gps_doc["longitude"] = longitude;
@@ -1688,7 +1450,7 @@ void publishGPSCoordinates() {
 
 void publishVerion() {
   DynamicJsonDocument ver_doc(512);
-  ver_doc["id"] = MAC_ID;
+  ver_doc["mac_id"] = MAC_ID;
   ver_doc["info"] = "Version";
   ver_doc["version"] = currentVersion;
   ver_doc["deviceType"] = deviceTypes[deviceType];
@@ -1704,7 +1466,7 @@ void publishVerion() {
 
 void publishStatus() {
   DynamicJsonDocument status_doc(512);
-  status_doc["id"] = MAC_ID;
+  status_doc["mac_id"] = MAC_ID;
   status_doc["info"] = "Status";
   status_doc["status"] = "Active";
   status_doc["deviceType"] = deviceTypes[deviceType];
@@ -1726,60 +1488,6 @@ void writeThresholdCheckStateIntoEEPROM(String state) {
   }
 }
 
-String getDoorState() {
-  String currentDoorStatus = "Unknown";
-  loopMQTT();
-  Serial0.println("GETDATA");  //sending GETDATA command to MS51 controller
-  delay(1000);
-  readBuffer = Serial0.readStringUntil('\n');
-  // Serial.println(readBuffer);
-  DynamicJsonDocument door(512);
-  DeserializationError error = deserializeJson(door, readBuffer);
-  loopMQTT();
-  if (error) {
-    Serial.print("JSON parse error: ");
-    Serial.println(error.c_str());
-    return currentDoorStatus;
-  }
-  // Extract the value of DI1
-  int di1 = door["DI1"];
-  // Serial.print("DI1 = ");
-  // Serial.println(di1);
-
-  currentDoorStatus = di1 == 0 ? "Closed" : "Open";
-  // currentDoorStatus = di1 == 0 ? "Open" : "Closed";
-
-  if (!currentDoorStatus.equals(doorStatus)) {
-    char *message = "";
-    if (currentDoorStatus.equals("Open")) {
-      message = "ALERT: The DOOR is OPEN.";
-      publishDoorStatus();
-    } else if (currentDoorStatus.equals("Closed")) {
-      message = "NOTICE: The DOOR is CLOSED.";
-    }
-    // sendSMSUsingTinyGSM(message);
-    doorStatus = currentDoorStatus;
-  }
-  loopMQTT();
-  Serial.println("Door_Status : " + String(currentDoorStatus));
-  return currentDoorStatus;
-}
-
-void publishDoorStatus() {
-  DynamicJsonDocument door_doc(512);
-  door_doc["id"] = MAC_ID;
-  door_doc["info"] = "Door_Status";
-  door_doc["status"] = "Open";
-  door_doc["deviceType"] = deviceTypes[deviceType];
-  String door_Str;
-  serializeJson(door_doc, door_Str);
-  if (securedMode) {
-    door_Str = initiateEncryption(door_Str);
-  }
-  if (mqtt.connected()) {
-    mqtt.publish("pqm", door_Str.c_str());
-  }
-}
 
 String getDateTime() {
   String dateAndTime = "Unknown";
@@ -1809,40 +1517,6 @@ String getDateTime() {
   return dateAndTime;
 }
 
-// ------------------ GET RTC TIMESTAMP ------------------
-String getRTCTimestamp() {
-  DateTime now = rtc.now();
-
-  char buffer[25];
-  sprintf(buffer, "%04d/%02d/%02d %02d:%02d:%02d",
-          now.year(),
-          now.month(),
-          now.day(),
-          now.hour(),
-          now.minute(),
-          now.second());
-
-  return String(buffer);
-}
-
-bool readParamFromMeter(uint16_t paramAddress, float &targetVar) {
-  uint16_t answer = 0;
-  uint16_t DATA1[10];
-  answer = node.readHoldingRegisters(1, paramAddress, 6);
-  if (answer == node.ku8MBSuccess) {
-    for (int Aj = 0; Aj < 6; Aj++) {
-      DATA1[Aj] = node.getResponseBuffer(Aj);
-    }
-    uint32_t combined = DATA1[1];
-    combined = (combined << 16) | DATA1[0];
-    memcpy(&targetVar, &combined, 4);
-    delay(25);
-    loopMQTT();
-    return true;
-  }
-  loopMQTT();
-  return false;
-}
 
 String getCurrentTime() {
   time_t currentEpoch = baseEpoch + ((millis() - baseMillis) / 1000);
@@ -2099,20 +1773,14 @@ void addJSY354MainValues(JsonDocument &docu, uint16_t *allRegs) {
 
 
 // Read one JSY-MK-1039 and add it under its device name.
-bool publishJSY1039Meter(uint8_t slaveId, const char *meterName, JsonDocument &group, int &devicesAdded) {
+bool publishJSY1039Meter(uint16_t deviceId, uint8_t slaveId, const char *meterName, JsonDocument &group, int &devicesAdded) {
   uint8_t meterResult = node.readHoldingRegisters(slaveId, 0x0048, 9);
   if (meterResult != node.ku8MBSuccess) {
     Serial.print("JSY-MK-1039 read failed. Slave ID = ");
     Serial.print(slaveId);
     Serial.print(", result = ");
     Serial.println(meterResult);
-    if (!group.containsKey("devices")) group.createNestedArray("devices");
-    JsonObject failed = group["devices"].as<JsonArray>().createNestedObject();
-    failed["slaveId"] = slaveId;
-    failed["name"] = meterName;
-    failed["deviceType"] = deviceTypeForSlave(slaveId);
-    failed["errorType"] = "Modbus Error";
-    failed["errorCode"] = String(meterResult);
+    publishError(String(meterResult), "Modbus Error", deviceId, deviceTypeForSlave(slaveId), slaveId);
     return false;
   }
 
@@ -2126,9 +1794,10 @@ bool publishJSY1039Meter(uint8_t slaveId, const char *meterName, JsonDocument &g
 
   if (!group.containsKey("devices")) group.createNestedArray("devices");
   JsonObject meter = group["devices"].as<JsonArray>().createNestedObject();
-  meter["slaveId"] = slaveId;
-  meter["name"] = meterName;
-  meter["deviceType"] = deviceTypeForSlave(slaveId);
+  meter["device_id"] = deviceId;
+  meter["device_sid"] = slaveId;
+  // meter["device_name"] = meterName;
+  meter["device_type"] = deviceTypeForSlave(slaveId);
   char reading[16];
   snprintf(reading, sizeof(reading), "%.2f", voltageRaw / 100.0);
   meter["V"] = reading;
@@ -2155,8 +1824,8 @@ bool publishJSY1039Meter(uint8_t slaveId, const char *meterName, JsonDocument &g
       float PF_ = powerFactorRaw / 1000.0;
       float FRQ_ = frequencyRaw / 100.0;
 
-      float VRL = preferences.getString("VRL").toFloat();
-      float VRU = preferences.getString("VRU").toFloat();
+      float V1PL = preferences.getString("V1PL").toFloat();
+      float V1PU = preferences.getString("V1PU").toFloat();
       float VRLW = preferences.getString("VRLW").toFloat();
       float VRUW = preferences.getString("VRUW").toFloat();
       float IU = preferences.getString("IU").toFloat();
@@ -2174,18 +1843,17 @@ bool publishJSY1039Meter(uint8_t slaveId, const char *meterName, JsonDocument &g
       serializeJson(group, jsonString);
       const char *dt = globalDateTime.c_str();
 
-      if (checkThresholdBreach(VR_, VRLW, VRUW, VRL, VRU, "VR", jsonString, dt, slaveId, meterName)) { };
-      if (checkSingleThresholdBreach(IR_, IUW, IU, "IR", jsonString, dt, slaveId, meterName)) { };
-      if (checkSingleLowerThresholdBreach(PF_, PFLW, PFL, "PF", jsonString, dt, slaveId, meterName)) { };
-      if (checkThresholdBreach(FRQ_, FRQLW, FRQUW, FRQL, FRQU, "FRQ", jsonString, dt, slaveId, meterName)) { };
-      if (checkSingleThresholdBreach(WT_, WATTSUW, WATTSU, "WATTS", jsonString, dt, slaveId, meterName)) { };
+      if (checkThresholdBreach(VR_, VRLW, VRUW, V1PL, V1PU, "VR", jsonString, dt, slaveId, deviceId)) { };
+      if (checkSingleThresholdBreach(IR_, IUW, IU, "IR", jsonString, dt, slaveId, deviceId)) { };
+      if (checkSingleLowerThresholdBreach(PF_, PFLW, PFL, "PF", jsonString, dt, slaveId, deviceId)) { };
+      if (checkThresholdBreach(FRQ_, FRQLW, FRQUW, FRQL, FRQU, "FRQ", jsonString, dt, slaveId, deviceId)) { };
+      if (checkSingleThresholdBreach(WT_, WATTSUW, WATTSU, "WATTS", jsonString, dt, slaveId, deviceId)) { };
     } while (false);
   } else {
     Serial.println("Thresholds checking disabled.");
   }
 
   devicesAdded++;
-  Serial.printf("%s slave %u added\n", meterName, slaveId);
   return true;
 }
 
@@ -2196,60 +1864,31 @@ bool publishSinglePhaseReadings(JsonDocument &singlePhaseReadings) {
     return false;
   }
   singlePhaseReadings["numberOfDevices"] = count;
+
+  // S mode: publish one flat reading instead of a devices list.
+  if (singleModeFormat && count == 1) {
+    JsonObject device = singlePhaseReadings["devices"][0];
+    DynamicJsonDocument flat(4096);
+    flat["mac_id"] = MAC_ID;
+    flat["info"] = "Readings";
+    flat["dateTime"] = singlePhaseReadings["dateTime"];
+    // flat["numberOfDevices"] = 1;
+    flat["device_id"] = device["device_id"];
+    // flat["device_name"] = device["device_name"];
+    flat["device_type"] = device["device_type"];
+    flat["device_sid"] = device["device_sid"];
+    for (JsonPair reading : device) {
+      String key = reading.key().c_str();
+      if (key == "device_id" || key == "mac_id" || key == "device_sid" || key == "device_name" || key == "device_type") continue;
+      flat[key] = reading.value();
+    }
+    return publishReadingChunk(flat);
+  }
+
   return publishReadingChunk(singlePhaseReadings);
 }
 
 void readAndPublishParams() {
-
-  // SINGLE DEVICE MODE
-  if (singleDeviceMode) {
-    unsigned long currentMillis = millis();
-    readingsSamplingInterval = preferences.getString("SAMPRATE").toInt() * 1000;
-    if (readingsSamplingInterval == 0) {
-      readingsSamplingInterval = 1000;
-    }
-    if (currentMillis - previouslySampledMillis < readingsSamplingInterval) {
-      return;
-    }
-    readingsPublishingInterval = preferences.getString("INTERVAL").toInt() * 1000;
-    if (readingsPublishingInterval == 0) {
-      readingsPublishingInterval = 1000;
-    }
-    bool publishDue = currentMillis - previouslyPublishedMillis >= readingsPublishingInterval;
-    globalDateTime = getCurrentTime();
-
-    // S,1 and S,2 = 1-phase meter. S,3 and S,4 = 3-phase meter.
-    bool threePhase = (publishedDeviceTypeCode == "3" || publishedDeviceTypeCode == "4");
-
-    if (threePhase) {
-      DynamicJsonDocument group(256);
-      int devicesAdded = 0;
-      bool threePhasePublished = false;
-      readOneConfigured354(currentMillis, publishDue, group, devicesAdded, threePhasePublished);
-      if (publishDue && threePhasePublished) {
-        previouslyPublishedMillis = currentMillis;
-      }
-    } else if (publishDue) {
-      DynamicJsonDocument singlePhaseReadings(2048);
-      int devicesAdded = 0;
-      singlePhaseReadings["id"] = MAC_ID;
-      singlePhaseReadings["info"] = "Readings";
-      singlePhaseReadings["dateTime"] = globalDateTime;
-      singlePhaseReadings["numberOfDevices"] = 1;
-      singlePhaseReadings.createNestedArray("devices");
-      clearBuffer();
-      publishJSY1039Meter(1, "Device1", singlePhaseReadings, devicesAdded);
-      if (singlePhaseReadings["devices"].size() > 0 && publishReadingChunk(singlePhaseReadings)) {
-        previouslyPublishedMillis = currentMillis;
-      }
-    }
-
-    previouslySampledMillis = currentMillis;
-    return;
-  }
-
-
-  // MULTIPLE DEVICE MODE
 
   if (meterSetupCount == 0) {
     return;
@@ -2276,7 +1915,7 @@ void readAndPublishParams() {
   int devicesAdded = 0;
   bool threePhasePublished = false;
 
-  singlePhaseReadings["id"] = MAC_ID;
+  singlePhaseReadings["mac_id"] = MAC_ID;
   singlePhaseReadings["info"] = "Readings";
   singlePhaseReadings["dateTime"] = globalDateTime;
   singlePhaseReadings["numberOfDevices"] = 0;
@@ -2294,17 +1933,16 @@ void readAndPublishParams() {
       if ((pass == 0 && !threePhase) ||(pass == 1 && threePhase)) {
         continue;
       }
-      if (publishDue && !singleDeviceMode) {
-        Serial.printf("Device %d (%s) slave %u is %s\n",
-                      i + 1, meter.name, meter.slaveId, threePhase ? "3P" : "1P");
-      }
       if (threePhase && publishDue) {
         active354Slave = meter.slaveId;
+        active354DeviceId = meter.deviceId;
+        active354Name = meter.name;
         deviceType = deviceTypeNameFromCode(meter.typeCode == 4 ? 4 : 3);
         readOneConfigured354(currentMillis,publishDue,singlePhaseReadings,devicesAdded,threePhasePublished);
       } else if (publishDue) {
         clearBuffer();
-        publishJSY1039Meter(meter.slaveId,meter.name,singlePhaseReadings,devicesAdded
+        deviceType = deviceTypeNameFromCode(meter.typeCode);
+        publishJSY1039Meter(meter.deviceId,meter.slaveId,meter.name,singlePhaseReadings,devicesAdded
         );
       }
     }
@@ -2312,6 +1950,10 @@ void readAndPublishParams() {
 
 
   // PUBLISH SINGLE-PHASE READINGS
+
+  if (publishDue && devicesAdded == meterSetupCount) {
+    Serial.println("All devices added successfully");
+  }
 
   bool singlePhasePublished = false;
   if (publishDue && singlePhaseReadings["devices"].size() > 0) {
@@ -2339,7 +1981,7 @@ void readOneConfigured354(unsigned long currentMillis, bool publishDue, JsonDocu
   if (1) {
 
     DynamicJsonDocument docu(16384);
-    docu["id"] = MAC_ID;
+    docu["mac_id"] = MAC_ID;
     docu["info"] = "Readings";
     String dateTime;
     // docu["dateTime"] = dateTime = globalDateTime = getDateTime();
@@ -2363,6 +2005,10 @@ void readOneConfigured354(unsigned long currentMillis, bool publishDue, JsonDocu
     float VYBU = preferences.getString("VYBU").toFloat();
     float VBRL = preferences.getString("VBRL").toFloat();
     float VBRU = preferences.getString("VBRU").toFloat();
+    float V1PL = preferences.getString("V1PL").toFloat();
+    float V1PU = preferences.getString("V1PU").toFloat();
+    float V2PL = preferences.getString("V2PL").toFloat();
+    float V2PU = preferences.getString("V2PU").toFloat();
     float WATTSL = preferences.getString("WATTSL").toFloat();
     float WATTSU = preferences.getString("WATTSU").toFloat();
     float IRU = preferences.getString("IRU").toFloat();
@@ -2388,15 +2034,6 @@ void readOneConfigured354(unsigned long currentMillis, bool publishDue, JsonDocu
     float IBUW = preferences.getString("IBUW").toFloat();
     readingsPublishingInterval = preferences.getString("INTERVAL").toInt() * 1000;
 
-    float V1PL = preferences.getString("V1PL").toFloat();
-    float V1PU = preferences.getString("V1PU").toFloat();
-    float V1PLW = preferences.getString("V1PLW").toFloat();
-    float V1PUW = preferences.getString("V1PUW").toFloat();
-
-    float V2PL = preferences.getString("V2PL").toFloat();
-    float V2PU = preferences.getString("V2PU").toFloat();
-    float V2PLW = preferences.getString("V2PLW").toFloat();
-    float V2PUW = preferences.getString("V2PUW").toFloat();
 
     float IU = preferences.getString("IU").toFloat();
     float IUW = preferences.getString("IUW").toFloat();
@@ -2449,7 +2086,6 @@ void readOneConfigured354(unsigned long currentMillis, bool publishDue, JsonDocu
         }
       }
     }
-
 
 
     // ============================================================
@@ -2513,30 +2149,9 @@ void readOneConfigured354(unsigned long currentMillis, bool publishDue, JsonDocu
     } else {
       Serial.print("Modbus read failed. Slave ID = ");
       Serial.println(active354Slave);
-      const char *meterName = meterNameForSlave(active354Slave);
-      if (meterName[0] == '\0') meterName = "Device1";
-      if (singleDeviceMode && publishDue) {
-        DynamicJsonDocument failedReading(512);
-        failedReading["id"] = MAC_ID;
-        failedReading["info"] = "Readings";
-        failedReading["dateTime"] = globalDateTime;
-        failedReading["numberOfDevices"] = 1;
-        JsonObject failed = failedReading.createNestedArray("devices").createNestedObject();
-        failed["slaveId"] = active354Slave;
-        failed["name"] = meterName;
-        failed["deviceType"] = deviceTypeForSlave(active354Slave);
-        failed["errorType"] = "Modbus Error";
-        failed["errorCode"] = String(result);
-        if (publishReadingChunk(failedReading)) threePhasePublished = true;
-      } else if (!singleDeviceMode) {
-        if (!group.containsKey("devices")) group.createNestedArray("devices");
-        JsonObject failed = group["devices"].as<JsonArray>().createNestedObject();
-        failed["slaveId"] = active354Slave;
-        failed["name"] = meterName;
-        failed["deviceType"] = deviceTypeForSlave(active354Slave);
-        failed["errorType"] = "Modbus Error";
-        failed["errorCode"] = String(result);
-        devicesAdded++;
+      if (publishDue) {
+        publishError(String(result), "Modbus Error", active354DeviceId, deviceTypeForSlave(active354Slave), active354Slave);
+        threePhasePublished = true;
       }
       return;
     }
@@ -2619,10 +2234,9 @@ void readOneConfigured354(unsigned long currentMillis, bool publishDue, JsonDocu
 
     // if (IAVG_ > 0) {
     if (publishDue && (deviceType.equals("3P-Adv") || deviceType.equals("3P-Basic"))) {
-      const char *meterName = meterNameForSlave(active354Slave);
-      if (meterName[0] == '\0') meterName = "Device1";
       docu["slaveId"] = active354Slave;
-      docu["name"] = meterName;
+      docu["device_id"] = active354DeviceId;
+      docu["name"] = active354Name;
       if (singleDeviceMode) {
         if (publish354Reading(docu, group)) threePhasePublished = true;
       } else {
@@ -2650,51 +2264,48 @@ void readOneConfigured354(unsigned long currentMillis, bool publishDue, JsonDocu
 
     previouslySampledMillis = currentMillis;
 
-    const char *breachMeterName = meterNameForSlave(active354Slave);
-    if (breachMeterName[0] == '\0') breachMeterName = "Device1";
-
     if (!checkThresholds.equals("DISABLE_THRESHOLD_CHECK")) {
       // if (IAVG_ > 0) {
       do {
         if (deviceType.equals("3P-Adv") || deviceType.equals("3P-Basic")) {
-          if (checkThresholdBreach(VR_, V1PLW, V1PUW, V1PL, V1PU, "VR", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkThresholdBreach(VY_, V1PLW, V1PUW, V1PL, V1PU, "VY", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkThresholdBreach(VB_, V1PLW, V1PUW, V1PL, V1PU, "VB", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkThresholdBreach(VRY_, V2PLW, V2PUW, V2PL, V2PU, "VRY", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkThresholdBreach(VYB_, V2PLW, V2PUW, V2PL, V2PU, "VYB", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkThresholdBreach(VBR_, V2PLW, V2PUW, V2PL, V2PU, "VBR", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
+          if (checkThresholdBreach(VR_, VRLW, VRUW, V1PL, V1PU, "VR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkThresholdBreach(VY_, VYLW, VYUW, V1PL, V1PU, "VY", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkThresholdBreach(VB_, VBLW, VBUW, V1PL, V1PU, "VB", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkThresholdBreach(VRY_, VRYLW, VRYUW, V2PL, V2PU, "VRY", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkThresholdBreach(VYB_, VYBLW, VYBUW, V2PL, V2PU, "VYB", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkThresholdBreach(VBR_, VBRLW, VBRUW, V2PL, V2PU, "VBR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
 
-          if (checkSingleThresholdBreach(IR_, IUW, IU, "IR", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkSingleThresholdBreach(IY_, IUW, IU, "IY", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkSingleThresholdBreach(IB_, IUW, IU, "IB", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          // if (checkSingleThresholdBreach(IR_, IRUW, IRU, "IR", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          // if (checkSingleThresholdBreach(IY_, IYUW, IYU, "IY", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          // if (checkSingleThresholdBreach(IB_, IBUW, IBU, "IB", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
+          if (checkSingleThresholdBreach(IR_, IUW, IU, "IR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkSingleThresholdBreach(IY_, IUW, IU, "IY", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkSingleThresholdBreach(IB_, IUW, IU, "IB", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          // if (checkSingleThresholdBreach(IR_, IRUW, IRU, "IR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          // if (checkSingleThresholdBreach(IY_, IYUW, IYU, "IY", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          // if (checkSingleThresholdBreach(IB_, IBUW, IBU, "IB", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
 
-          if (checkSingleLowerThresholdBreach(PF_, PFLW, PFL, "PF", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkThresholdBreach(FRQ_, FRQLW, FRQUW, FRQL, FRQU, "FRQ", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
+          if (checkSingleLowerThresholdBreach(PF_, PFLW, PFL, "PF", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkThresholdBreach(FRQ_, FRQLW, FRQUW, FRQL, FRQU, "FRQ", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
 
-          if (checkSingleUpperCriticalThresholdBreach(VHR_, VTHDU, "VHR", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkSingleUpperCriticalThresholdBreach(VHY_, VTHDU, "VHY", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkSingleUpperCriticalThresholdBreach(VHB_, VTHDU, "VHB", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
+          if (checkSingleUpperCriticalThresholdBreach(VHR_, VTHDU, "VHR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkSingleUpperCriticalThresholdBreach(VHY_, VTHDU, "VHY", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkSingleUpperCriticalThresholdBreach(VHB_, VTHDU, "VHB", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
 
-          if (checkSingleUpperCriticalThresholdBreach(IHR_, ITHDU, "IHR", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkSingleUpperCriticalThresholdBreach(IHY_, ITHDU, "IHY", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkSingleUpperCriticalThresholdBreach(IHB_, ITHDU, "IHB", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
+          if (checkSingleUpperCriticalThresholdBreach(IHR_, ITHDU, "IHR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkSingleUpperCriticalThresholdBreach(IHY_, ITHDU, "IHY", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkSingleUpperCriticalThresholdBreach(IHB_, ITHDU, "IHB", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
 
           // checkThresholdBreach(WT_, WATTSLW, WATTSUW, WATTSL, WATTSU, "WATTS", jsonString);
           // if (checkThresholdBreach(WT_, WATTSLW, WATTSUW, WATTSL, WATTSU, "WATTS")) { publish = true; };
 
-          if (checkSingleThresholdBreach(WT_, WATTSUW, WATTSU, "WATTS", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
+          if (checkSingleThresholdBreach(WT_, WATTSUW, WATTSU, "WATTS", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
         }
         if (deviceType.equals("1P-Basic")) {
-          if (checkThresholdBreach(VR_, V1PLW, V1PUW, V1PL, V1PU, "VR1", jsonString, dt, active354Slave, breachMeterName)) { publish = true; }
-          if (checkSingleThresholdBreach(IR_, IUW, IU, "IR", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          // if (checkSingleUpperCriticalThresholdBreach(VHR_, VTHDU, "VHR", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          // if (checkSingleUpperCriticalThresholdBreach(IHR_, ITHDU, "IHR", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkSingleLowerThresholdBreach(PF_, PFLW, PFL, "PF", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkThresholdBreach(FRQ_, FRQLW, FRQUW, FRQL, FRQU, "FRQ", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
-          if (checkSingleThresholdBreach(WT_, WATTSUW, WATTSU, "WATTS", jsonString, dt, active354Slave, breachMeterName)) { publish = true; };
+          if (checkThresholdBreach(VR_, VRLW, VRUW, V1PL, V1PU, "VR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; }
+          if (checkSingleThresholdBreach(IR_, IUW, IU, "IR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          // if (checkSingleUpperCriticalThresholdBreach(VHR_, VTHDU, "VHR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          // if (checkSingleUpperCriticalThresholdBreach(IHR_, ITHDU, "IHR", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkSingleLowerThresholdBreach(PF_, PFLW, PFL, "PF", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkThresholdBreach(FRQ_, FRQLW, FRQUW, FRQL, FRQU, "FRQ", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
+          if (checkSingleThresholdBreach(WT_, WATTSUW, WATTSU, "WATTS", jsonString, dt, active354Slave, active354DeviceId)) { publish = true; };
         }
 
         // } else {
@@ -2874,7 +2485,7 @@ bool publishReadingChunk(JsonDocument &chunk) {
   if (chunkNo > 0 && totalChunks > 0) {
     Serial.printf("Chunk %d/%d: ", chunkNo, totalChunks);
   } else {
-    Serial.print("Data to be published: ");
+    Serial.print("Data to be published : ");
   }
   Serial.println(payload);
   Serial.printf("Readings size=%u\n", (unsigned)payload.length());
@@ -2913,23 +2524,25 @@ void copy354Fields(JsonObject meter, JsonDocument &src) {
 void add354ToDevices(JsonDocument &src, JsonDocument &group) {
   if (!group.containsKey("devices")) group.createNestedArray("devices");
   JsonObject meter = group["devices"].as<JsonArray>().createNestedObject();
-  meter["slaveId"] = src["slaveId"];
-  meter["name"] = src["name"];
-  meter["deviceType"] = deviceTypeForSlave(src["slaveId"].as<uint8_t>());
+  meter["device_id"] = src["device_id"];
+  meter["device_sid"] = src["slaveId"];
+  // meter["device_name"] = src["name"];
+  meter["device_type"] = deviceTypeForSlave(src["slaveId"]);
   copy354Fields(meter, src);
 }
 
 bool publish354Reading(JsonDocument &src, JsonDocument &singlePhase) {
   (void)singlePhase;
   DynamicJsonDocument chunk(16384);
-  chunk["id"] = src["id"];
+  chunk["mac_id"] = src["mac_id"];
   chunk["info"] = "Readings";
   chunk["dateTime"] = src["dateTime"];
   chunk["numberOfDevices"] = 1;
   JsonObject meter = chunk.createNestedArray("devices").createNestedObject();
-  meter["slaveId"] = src["slaveId"];
-  meter["name"] = src["name"];
-  meter["deviceType"] = deviceTypeForSlave(src["slaveId"].as<uint8_t>());
+  meter["device_id"] = src["device_id"];
+  meter["device_sid"] = src["slaveId"];
+  // meter["device_name"] = src["name"];
+  meter["device_type"] = deviceTypeForSlave(src["slaveId"]);
   copy354Fields(meter, src);
   return publishReadingChunk(chunk);
 }
@@ -2937,7 +2550,7 @@ bool publish354Reading(JsonDocument &src, JsonDocument &singlePhase) {
 bool publishChunk(JsonDocument &src, int chunkNo) {
   DynamicJsonDocument chunk(4096);
 
-  chunk["id"] = src["id"];
+  chunk["mac_id"] = src["mac_id"];
   chunk["info"] = src["info"];
   chunk["dateTime"] = src["dateTime"];
   chunk["deviceType"] = src["deviceType"];
@@ -3040,49 +2653,6 @@ bool publishChunk(JsonDocument &src, int chunkNo) {
   return false;
 }
 
-void checkVoltageDeviation(float reading, float average, String readingName, String readings, const char *dt, int eventId) {
-
-  if (average == 0.0) {
-    Serial.println("Average is zero, can't calculate deviation percentage");
-    return;
-  }
-
-  // Serial.printf("Reading of %s phase is %.2f\n", readingName.c_str(), reading);
-  // Serial.printf("Average of %s phase is %.2f\n", readingName.c_str(), average);
-
-  float deviation = average - reading;
-  // Serial.printf("Deviation of %s phase is %.2f\n", readingName.c_str(), deviation);
-
-  float deviationPercentage = (deviation / average) * 100.0;
-  // Serial.printf("Percentage deviation of %s phase is %.2f%%\n", readingName.c_str(), deviationPercentage);
-
-  if (deviationPercentage > 3) {
-    // if (true) {
-    publishDeviation(String(reading), String(readingName), "Critical", String(average), String(deviationPercentage), readings, dt, eventId);
-  }
-}
-
-void checkCurrentDeviation(float reading, float average, String readingName, String readings, const char *dt, int eventId) {
-
-  if (average == 0.0) {
-    Serial.println("Average is zero, can't calculate deviation percentage");
-    return;
-  }
-
-  // Serial.printf("Reading of %s phase is %.2f\n", readingName.c_str(), reading);
-  // Serial.printf("Average of %s phase is %.2f\n", readingName.c_str(), average);
-
-  float deviation = average - reading;
-  // Serial.printf("Deviation of %s phase is %.2f\n", readingName.c_str(), deviation);
-
-  float deviationPercentage = (deviation / average) * 100.0;
-  // Serial.printf("Percentage deviation of %s phase is %.2f%%\n", readingName.c_str(), deviationPercentage);
-
-  if (deviationPercentage > 20) {
-    // if (true) {
-    publishDeviation(String(reading), String(readingName), "Critical", String(average), String(deviationPercentage), readings, dt, eventId);
-  }
-}
 
 float getDeviationPercentage(float reading, float average) {
 
@@ -3100,9 +2670,6 @@ float getMaxDeviatedPercentage(float percentage1, float percentage2, float perce
 
   float maxDev = max(percentage1, max(percentage2, percentage3));
 
-  bool p1Max = abs(percentage1 - maxDev) < EPSILON;
-  bool p2Max = abs(percentage2 - maxDev) < EPSILON;
-  bool p3Max = abs(percentage3 - maxDev) < EPSILON;
 
   if (abs(percentage1 - maxDev) < EPSILON) {
     return percentage1;
@@ -3127,9 +2694,6 @@ bool getMaxDeviatedPhaseAndInitiatePublishDeviation(
 
   float maxDev = max(percentage1, max(percentage2, percentage3));
 
-  bool p1Max = abs(percentage1 - maxDev) < EPSILON;
-  bool p2Max = abs(percentage2 - maxDev) < EPSILON;
-  bool p3Max = abs(percentage3 - maxDev) < EPSILON;
 
   float readValue;
   String paramDeviated;
@@ -3159,7 +2723,7 @@ bool getMaxDeviatedPhaseAndInitiatePublishDeviation(
 
 void publishDeviation(String readValue, String paramDeviated, String severity, String average, String percentage, String readings, const char *dt, int eventId) {
   DynamicJsonDocument doc(1024);
-  doc["id"] = MAC_ID;
+  doc["mac_id"] = MAC_ID;
   doc["info"] = "Deviation detected";
   doc["severity"] = severity;
   doc["parameter"] = paramDeviated;
@@ -3182,80 +2746,12 @@ void publishDeviation(String readValue, String paramDeviated, String severity, S
   }
 }
 
-template<typename T>
-void serialLog(T value) {
-  Serial.println(value);
-
-  static String varMemoryAllocatedOnce;
-  varMemoryAllocatedOnce = "";
-  varMemoryAllocatedOnce += value;
-
-  // storeLog(varMemoryAllocatedOnce);
-}
-
-void storeLog(String data) {
-  const char *dt = globalDateTime.c_str();
-  storeDataIntoparticularDatedSdCardFile(dt, data);
-}
-
-void storeDataIntoparticularDatedSdCardFile(const char *dt, String jsonString) {
-
-  getFileNameFromDateTime(dt, myFilePath, sizeof(myFilePath));
-
-  if (safeAppendFile(SD, myFilePath, jsonString.c_str())) {
-  } else {
-    // If write failed, try to reinitialize SD card
-    if (!initSDCard()) {
-      Serial.println("Failed to reinitialize SD card");
-    }
-  }
-}
-
-String getONTime(uint32_t totalSeconds) {
-  uint32_t hours = totalSeconds / 3600;
-  uint32_t minutes = (totalSeconds % 3600) / 60;
-  uint32_t seconds = totalSeconds % 60;
-
-  String h = String(hours);
-  String m = (minutes < 10 ? "0" : "") + String(minutes);
-  String s = (seconds < 10 ? "0" : "") + String(seconds);
-
-  return h + ":" + m + ":" + s;
-}
-
-float getFloatFromBuffer(uint8_t index) {
-  uint16_t lo = node.getResponseBuffer(index);
-  uint16_t hi = node.getResponseBuffer(index + 1);
-
-  uint32_t raw = ((uint32_t)hi << 16) | lo;
-  float val;
-  memcpy(&val, &raw, sizeof(float));
-  return val;
-}
-
-uint32_t getLongInverseFromBuffer(uint8_t index) {
-  uint16_t hi = node.getResponseBuffer(index);
-  uint16_t lo = node.getResponseBuffer(index + 1);
-
-  return ((uint32_t)hi << 16) | lo;
-}
 
 void clearBuffer() {
   delay(25);
   node.clearResponseBuffer();
 }
 
-void storeReadingsIntoSDCard(String jsonString) {
-  if (safeAppendFile(SD, filePath, jsonString.c_str())) {
-    // Read the file again
-    // readFile(SD, filePath);
-  } else {
-    // If write failed, try to reinitialize SD card
-    if (!initSDCard()) {
-      Serial.println("Failed to reinitialize SD card");
-    }
-  }
-}
 
 struct BreachAlertSlot {
   char key[32];
@@ -3296,9 +2792,7 @@ bool breachAlertDue(const String &phase, const char *side, uint8_t slaveId) {
   return true;
 }
 
-bool checkThresholdBreach(float value, float lowerWarning, float upperWarning, float lowerCritical, float upperCritical, String phase, String readings, const char *dt, uint8_t slaveId, const char *meterName) {
-  
-  
+bool checkThresholdBreach(float value, float lowerWarning, float upperWarning, float lowerCritical, float upperCritical, String phase, String readings, const char *dt, uint8_t slaveId, uint16_t deviceId) {
   loopMQTT();
   bool flag = false;
   int eventId = -1;
@@ -3315,7 +2809,7 @@ bool checkThresholdBreach(float value, float lowerWarning, float upperWarning, f
   if (low || high) {
     const char *side = low ? "LOW" : "HIGH";
     if (breachAlertDue(phase, side, slaveId)) {
-      publishBreach(String(lowerCritical), String(upperCritical), String(value), phase, "Critical", readings, dt, eventId, slaveId, meterName);
+      publishBreach(String(lowerCritical), String(upperCritical), String(value), phase, "Critical", readings, dt, eventId, slaveId, deviceId);
       flag = true;
     }
   }
@@ -3323,7 +2817,7 @@ bool checkThresholdBreach(float value, float lowerWarning, float upperWarning, f
   return flag;
 }
 
-bool checkSingleThresholdBreach(float value, float upperWarning, float upperCritical, String phase, String readings, const char *dt, uint8_t slaveId, const char *meterName) {
+bool checkSingleThresholdBreach(float value, float upperWarning, float upperCritical, String phase, String readings, const char *dt, uint8_t slaveId, uint16_t deviceId) {
   loopMQTT();
   bool flag = false;
   int eventId = -1;
@@ -3334,7 +2828,7 @@ bool checkSingleThresholdBreach(float value, float upperWarning, float upperCrit
 
   if (upperCritical > 0.0f && value > upperCritical) {
     if (breachAlertDue(phase, "HIGH", slaveId)) {
-      publishBreach1(String(upperCritical), String(value), phase, "Critical", readings, dt, eventId, slaveId, meterName);
+      publishBreach1(String(upperCritical), String(value), phase, "Critical", readings, dt, eventId, slaveId, deviceId);
       flag = true;
     }
   }
@@ -3342,13 +2836,13 @@ bool checkSingleThresholdBreach(float value, float upperWarning, float upperCrit
   return flag;
 }
 
-bool checkSingleLowerThresholdBreach(float value, float lowerWarning, float lowerCritical, String phase, String readings, const char *dt, uint8_t slaveId, const char *meterName) {
+bool checkSingleLowerThresholdBreach(float value, float lowerWarning, float lowerCritical, String phase, String readings, const char *dt, uint8_t slaveId, uint16_t deviceId) {
   loopMQTT();
   bool flag = false;
 
   if (lowerCritical > 0.0f && value < lowerCritical) {
     if (breachAlertDue(phase, "LOW", slaveId)) {
-      publishLowerBreach1(String(lowerCritical), String(value), phase, "Critical", readings, dt, slaveId, meterName);
+      publishLowerBreach1(String(lowerCritical), String(value), phase, "Critical", readings, dt, slaveId, deviceId);
       flag = true;
     }
   }
@@ -3356,7 +2850,7 @@ bool checkSingleLowerThresholdBreach(float value, float lowerWarning, float lowe
   return flag;
 }
 
-bool checkSingleUpperCriticalThresholdBreach(float value, float upperCritical, String phase, String readings, const char *dt, uint8_t slaveId, const char *meterName) {
+bool checkSingleUpperCriticalThresholdBreach(float value, float upperCritical, String phase, String readings, const char *dt, uint8_t slaveId, uint16_t deviceId) {
   loopMQTT();
   bool flag = false;
   int eventId = -1;
@@ -3367,7 +2861,7 @@ bool checkSingleUpperCriticalThresholdBreach(float value, float upperCritical, S
 
   if (upperCritical > 0.0f && value > upperCritical) {
     if (breachAlertDue(phase, "HIGH", slaveId)) {
-      publishUpperCriticalBreach1(String(upperCritical), String(value), phase, "Critical", readings, dt, eventId, slaveId, meterName);
+      publishUpperCriticalBreach1(String(upperCritical), String(value), phase, "Critical", readings, dt, eventId, slaveId, deviceId);
       flag = true;
     }
   }
@@ -3375,7 +2869,7 @@ bool checkSingleUpperCriticalThresholdBreach(float value, float upperCritical, S
   return flag;
 }
 
-void publishBreach(String thresholdLower, String thresholdUpper, String readValue, String paramBreached, String severity, String readings, const char *dt, int eventId, uint8_t slaveId, const char *meterName) {
+void publishBreach(String thresholdLower, String thresholdUpper, String readValue, String paramBreached, String severity, String readings, const char *dt, int eventId, uint8_t slaveId, uint16_t deviceId) {
   // if (severity.equals("Critical") && !paramBreached.equals("WATTS")) {
   //   Serial.println("*********** Turning OFF Motor due to " + paramBreached + " mismatch***********");
   //   Serial0.println("RL2OFF");
@@ -3386,12 +2880,12 @@ void publishBreach(String thresholdLower, String thresholdUpper, String readValu
   //   enableAutoRestart();
   // }
   DynamicJsonDocument doc(1024);
-  doc["id"] = MAC_ID;
+  doc["mac_id"] = MAC_ID;
   doc["info"] = "Threshold has been breached";
   doc["severity"] = severity;
   doc["parameter"] = paramBreached;
   doc["slaveId"] = slaveId;
-  doc["name"] = meterName;
+  doc["device_id"] = deviceId;
   doc["thresholdLower"] = thresholdLower;
   doc["thresholdUpper"] = thresholdUpper;
   doc["readingFromMeter"] = readValue;
@@ -3412,7 +2906,7 @@ void publishBreach(String thresholdLower, String thresholdUpper, String readValu
   }
 }
 
-void publishBreach1(String thresholdUpper, String readValue, String paramBreached, String severity, String readings, const char *dt, int eventId, uint8_t slaveId, const char *meterName) {
+void publishBreach1(String thresholdUpper, String readValue, String paramBreached, String severity, String readings, const char *dt, int eventId, uint8_t slaveId, uint16_t deviceId) {
   // if (severity.equals("Critical")) {
   //   Serial.println("*********** Turning OFF Motor due to " + paramBreached + " mismatch***********");
   //   Serial0.println("RL2OFF");
@@ -3423,12 +2917,12 @@ void publishBreach1(String thresholdUpper, String readValue, String paramBreache
   //   enableAutoRestart();
   // }
   DynamicJsonDocument doc(1024);
-  doc["id"] = MAC_ID;
+  doc["mac_id"] = MAC_ID;
   doc["info"] = "Threshold has been breached";
   doc["severity"] = severity;
   doc["parameter"] = paramBreached;
   doc["slaveId"] = slaveId;
-  doc["name"] = meterName;
+  doc["device_id"] = deviceId;
   doc["thresholdUpper"] = thresholdUpper;
   doc["readingFromMeter"] = readValue;
   doc["eventId"] = String(eventId);
@@ -3448,7 +2942,7 @@ void publishBreach1(String thresholdUpper, String readValue, String paramBreache
   }
 }
 
-void publishLowerBreach1(String thresholdLower, String readValue, String paramBreached, String severity, String readings, const char *dt, uint8_t slaveId, const char *meterName) {
+void publishLowerBreach1(String thresholdLower, String readValue, String paramBreached, String severity, String readings, const char *dt, uint8_t slaveId, uint16_t deviceId) {
   // if (severity.equals("Critical")) {
   //   Serial.println("*********** Turning OFF Motor due to " + paramBreached + " mismatch***********");
   //   Serial0.println("RL2OFF");
@@ -3459,12 +2953,12 @@ void publishLowerBreach1(String thresholdLower, String readValue, String paramBr
   //   enableAutoRestart();
   // }
   DynamicJsonDocument doc(1024);
-  doc["id"] = MAC_ID;
+  doc["mac_id"] = MAC_ID;
   doc["info"] = "Threshold has been breached";
   doc["severity"] = severity;
   doc["parameter"] = paramBreached;
   doc["slaveId"] = slaveId;
-  doc["name"] = meterName;
+  doc["device_id"] = deviceId;
   doc["thresholdLower"] = thresholdLower;
   doc["readingFromMeter"] = readValue;
   doc["deviceType"] = deviceTypes[deviceType];
@@ -3483,7 +2977,7 @@ void publishLowerBreach1(String thresholdLower, String readValue, String paramBr
   }
 }
 
-void publishUpperCriticalBreach1(String thresholdUpper, String readValue, String paramBreached, String severity, String readings, const char *dt, int eventId, uint8_t slaveId, const char *meterName) {
+void publishUpperCriticalBreach1(String thresholdUpper, String readValue, String paramBreached, String severity, String readings, const char *dt, int eventId, uint8_t slaveId, uint16_t deviceId) {
   // if (severity.equals("Critical")) {
   //   Serial.println("*********** Turning OFF Motor due to " + paramBreached + " mismatch***********");
   //   Serial0.println("RL2OFF");
@@ -3494,12 +2988,12 @@ void publishUpperCriticalBreach1(String thresholdUpper, String readValue, String
   //   enableAutoRestart();
   // }
   DynamicJsonDocument doc(1024);
-  doc["id"] = MAC_ID;
+  doc["mac_id"] = MAC_ID;
   doc["info"] = "Threshold has been breached";
   doc["severity"] = severity;
   doc["parameter"] = paramBreached;
   doc["slaveId"] = slaveId;
-  doc["name"] = meterName;
+  doc["device_id"] = deviceId;
   doc["thresholdUpper"] = thresholdUpper;
   doc["readingFromMeter"] = readValue;
   doc["eventId"] = String(eventId);
@@ -3586,7 +3080,7 @@ void initiateEEPROMwrite(String key, String value) {
 void initiateEEPROMread() {
   Serial.println("************ Threshold-Data ************");
   DynamicJsonDocument thresholds(1024);
-  thresholds["id"] = MAC_ID;
+  thresholds["mac_id"] = MAC_ID;
   thresholds["info"] = "Thresholds";
   // thresholds["VRL"] = String(preferences.getString("VRL"));
   // thresholds["VRU"] = String(preferences.getString("VRU"));
@@ -4083,135 +3577,6 @@ void createDir(fs::FS &fs, const char *path) {
   }
 }
 
-void removeDir(fs::FS &fs, const char *path) {
-  Serial.printf("Removing Dir: %s\n", path);
-  if (fs.rmdir(path)) {
-    Serial.println("Dir removed");
-  } else {
-    Serial.println("rmdir failed");
-  }
-}
-
-void readFile(fs::FS &fs, const char *path) {
-  Serial.printf("Reading file: %s\n", path);
-
-  File file = fs.open(path);
-  if (!file) {
-    Serial.println("Failed to open file for reading");
-    return;
-  }
-
-  Serial.println("Read from file: ");
-  while (file.available()) {
-    Serial.write(file.read());
-  }
-  Serial.println();
-  file.close();
-}
-
-void writeFile(fs::FS &fs, const char *path, const char *message) {
-  Serial.printf("Writing file: %s\n", path);
-
-  // Check if file exists
-  if (fs.exists(path)) {
-    Serial.println("File already exists, will be overwritten");
-  } else {
-    Serial.println("Creating new file");
-  }
-
-  File file = fs.open(path, FILE_WRITE);
-  if (!file) {
-    Serial.println("Failed to open file for writing");
-    return;
-  }
-  if (file.print(message)) {
-    Serial.println("File written");
-  } else {
-    Serial.println("Write failed");
-  }
-  file.close();
-}
-
-void appendFile(fs::FS &fs, const char *path, const char *message) {
-  Serial.printf("Appending to file: %s\n", path);
-
-  File file = fs.open(path, FILE_APPEND);
-  if (!file) {
-    Serial.println("Failed to open file for appending");
-    return;
-  }
-
-  // Add newline, timestamp, and message
-  if (file.print("\n")) {
-    if (file.printf("%s", message)) {
-      Serial.println("Message appended");
-    } else {
-      Serial.println("Append failed");
-    }
-  } else {
-    Serial.println("Failed to add newline");
-  }
-  file.close();
-}
-
-void renameFile(fs::FS &fs, const char *path1, const char *path2) {
-  Serial.printf("Renaming file %s to %s\n", path1, path2);
-  if (fs.rename(path1, path2)) {
-    Serial.println("File renamed");
-  } else {
-    Serial.println("Rename failed");
-  }
-}
-
-void deleteFile(fs::FS &fs, const char *path) {
-  Serial.printf("Deleting file: %s\n", path);
-  if (fs.remove(path)) {
-    Serial.println("File deleted");
-  } else {
-    Serial.println("Delete failed");
-  }
-}
-
-void testFileIO(fs::FS &fs, const char *path) {
-  File file = fs.open(path);
-  static uint8_t buf[512];
-  size_t len = 0;
-  uint32_t start = millis();
-  uint32_t end = start;
-  if (file) {
-    len = file.size();
-    size_t flen = len;
-    start = millis();
-    while (len) {
-      size_t toRead = len;
-      if (toRead > 512) {
-        toRead = 512;
-      }
-      file.read(buf, toRead);
-      len -= toRead;
-    }
-    end = millis() - start;
-    Serial.printf("%u bytes read for %u ms\n", flen, end);
-    file.close();
-  } else {
-    Serial.println("Failed to open file for reading");
-  }
-
-  file = fs.open(path, FILE_WRITE);
-  if (!file) {
-    Serial.println("Failed to open file for writing");
-    return;
-  }
-
-  size_t i;
-  start = millis();
-  for (i = 0; i < 2048; i++) {
-    file.write(buf, 512);
-  }
-  end = millis() - start;
-  Serial.printf("%u bytes written for %u ms\n", 2048 * 512, end);
-  file.close();
-}
 
 bool getFileNameFromDateTime(const char *dateTime, char *fileName, size_t fileNameSize) {
   int y, m, d, hh, mm, ss;
@@ -4311,68 +3676,13 @@ void deleteOldLogFiles(fs::FS &fs, const char *dirPath, const char *currentDateT
 }
 /**********************************************  ----------------- ***************************************************/
 /**********************************************  < SMS-Functions > ***************************************************/
-void sendSMS(char *messageText) {
-  Serial.println("Sending SMS...");
 
-  // Set SMS text mode
-  SerialAT.println("AT+CMGF=1");
-  delay(500);
-
-  // Send SMS command with phone number
-  Serial.print("Sending to: ");
-  Serial.println(phoneNumber);
-  SerialAT.print("AT+CMGS=\"");
-  SerialAT.print(phoneNumber);
-  SerialAT.println("\"");
-  delay(500);
-
-  // Check for ">" prompt
-  if (SerialAT.find(">")) {
-    // Send message content
-    SerialAT.print(messageText);
-    SerialAT.write(26);  // Ctrl+Z to send message
-    // Serial.println("SMS sent!");
-
-    // Wait for response
-    delay(5000);
-
-    // Read and print any response
-    while (SerialAT.available()) {
-      Serial.write(SerialAT.read());
-    }
-
-  } else {
-    Serial.println("Failed to get prompt");
-  }
-}
-
-// Alternative way to send SMS using TinyGSM library functions
-void sendSMSUsingTinyGSM(char *messageText) {
-  Serial.println("Sending SMS using TinyGSM...");
-
-  // Send SMS
-  if (modem.sendSMS(phoneNumber, messageText)) {
-    Serial.println("SMS sent successfully");
-    blinkLED(1);
-  } else {
-    Serial.println("SMS failed to send");
-    blinkLED(3);
-  }
-}
 /**********************************************  ----------------- ***************************************************/
-void blinkLED(int times) {
-  for (int i = 0; i < times; i++) {
-    digitalWrite(statusLED, LOW);
-    delay(200);
-    digitalWrite(statusLED, HIGH);
-    delay(200);
-  }
-}
 /**********************************************  ----------------- ***************************************************/
 /* -------------------------- Encryption - Decryption Methods  -----------------------*/
 
 String initiateEncryption(String plainText) {
-return encryptString(plainText, hashedKey, iv);
+  return encryptString(plainText, hashedKey, iv);
   //return plainText;
 }
 
@@ -4474,14 +3784,6 @@ String decryptString(const String &encryptedText, const byte *key, const byte *i
 
 // ---------------- GPS METHODS ---------------- //
 
-void enableGPS() {
-  Serial.println("Enabling GPS module...");
-  SerialAT.println("AT+QGPS=1");
-  delay(2000);
-  gpsData = SerialAT.readString();
-  Serial.print("GPS Enable Response: ");
-  Serial.println(gpsData);
-}
 
 bool getGPSLocation() {
   latitude = "";
@@ -4536,56 +3838,3 @@ String extractLongitude(String gpsData) {
 
 /* ---------------------------- Memory Related Functions --------------------------------*/
 
-void printMemoryInfo() {
-  Serial.println("\n====== ESP32 MEMORY INFO ======");
-
-  // -------- RAM (HEAP) --------
-  uint32_t totalHeap = heap_caps_get_total_size(MALLOC_CAP_8BIT);
-  uint32_t freeHeap = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-  uint32_t minHeap = heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT);
-
-  Serial.print("Total Heap (RAM): ");
-  Serial.print(totalHeap / 1024);
-  Serial.println(" KB");
-
-  Serial.print("Free Heap (RAM): ");
-  Serial.print(freeHeap / 1024);
-  Serial.println(" KB");
-
-  Serial.print("Minimum Free Heap Ever: ");
-  Serial.print(minHeap / 1024);
-  Serial.println(" KB");
-
-  // -------- INTERNAL RAM DETAILS --------
-  Serial.print("Free Internal RAM: ");
-  Serial.print(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
-  Serial.println(" KB");
-
-  // -------- PSRAM (if available) --------
-  if (psramFound()) {
-    Serial.print("Total PSRAM: ");
-    Serial.print(ESP.getPsramSize() / 1024);
-    Serial.println(" KB");
-
-    Serial.print("Free PSRAM: ");
-    Serial.print(ESP.getFreePsram() / 1024);
-    Serial.println(" KB");
-  } else {
-    Serial.println("PSRAM: Not available");
-  }
-
-  // -------- FLASH MEMORY --------
-  Serial.print("Flash Chip Size: ");
-  Serial.print(ESP.getFlashChipSize() / (1024 * 1024));
-  Serial.println(" MB");
-
-  Serial.print("Sketch Size: ");
-  Serial.print(ESP.getSketchSize() / 1024);
-  Serial.println(" KB");
-
-  Serial.print("Free Sketch Space (OTA): ");
-  Serial.print(ESP.getFreeSketchSpace() / 1024);
-  Serial.println(" KB");
-
-  Serial.println("================================\n");
-}
